@@ -65,6 +65,21 @@ jobs:
 
       - name: Build static AArch64 f2fs-shrink
         run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('UniXNU/scripts/dual_sys/f2fs-shrink.c')
+          text = p.read_text(encoding='utf-8')
+          old = '    if (memcmp(s, t, 3072) || le32(s) != F2FS_MAGIC || le32(s + 16) != 12 ||'
+          new = (
+              '    /* TWRP/HyperOS kernel switches update sb0 version[256] (bytes 1668..1923) on mount;\n'
+              '     * require all other 2816 superblock bytes (geometry, block_count, UUID, features, init_version, crc) to match. */\n'
+              '    if (memcmp(s, t, 1668) || memcmp(s + 1924, t + 1924, 3072 - 1924) || le32(s) != F2FS_MAGIC || le32(s + 16) != 12 ||'
+          )
+          if text.count(old) != 1:
+              raise SystemExit(f'Expected exactly 1 match for superblock memcmp, got {text.count(old)}')
+          p.write_text(text.replace(old, new, 1), encoding='utf-8')
+          print('PASS: patched f2fs-shrink.c super_blocks() to exempt version[256] (1668..1923)')
+          PY
           gcc -O2 -Wall -Wextra -Werror UniXNU/scripts/dual_sys/f2fs-shrink.c -o f2fs-shrink-host
           ./f2fs-shrink-host self-test
           aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror \
