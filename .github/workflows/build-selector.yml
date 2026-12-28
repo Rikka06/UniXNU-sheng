@@ -1,0 +1,103 @@
+name: build-host-tools
+
+on:
+  push:
+    branches:
+      - dualboot-v102
+    paths:
+      - '.github/workflows/build-selector.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-tools:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out device repository (pins only)
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: false
+
+      - name: Resolve pinned UniXNU commit
+        id: pin
+        run: |
+          python3 - device/configs/companion-pins.toml <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+
+          data = tomllib.loads(Path('device/configs/companion-pins.toml').read_text(encoding='utf-8'))
+          ref = data['companion']['unixnu']['commit']
+          if not re.fullmatch(r'[0-9a-f]{40}', ref):
+              raise SystemExit(f'Invalid pinned UniXNU commit: {ref!r}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f'unixnu_ref={ref}\n')
+          print(f'Resolved UniXNU ref: {ref}')
+          PY
+
+      - name: Check out UniXNU dual_sys source
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.pin.outputs.unixnu_ref }}
+          path: UniXNU
+          submodules: false
+          sparse-checkout: |
+            scripts/dual_sys
+
+      - name: Check out Sheng-XNU-DualBooter selector source
+        uses: actions/checkout@v4
+        with:
+          repository: lihaoyun6/Sheng-XNU-DualBooter
+          ref: a41bf057318caa764bdf21229bc4e3ac4f79574f
+          path: Sheng-XNU-DualBooter
+          submodules: false
+          sparse-checkout: |
+            firmware/selector
+
+      - name: Install cross-compile and LLVM toolchains
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu libc6-dev-arm64-cross clang llvm make file binutils
+
+      - name: Build static AArch64 f2fs-shrink
+        run: |
+          gcc -O2 -Wall -Wextra -Werror UniXNU/scripts/dual_sys/f2fs-shrink.c -o f2fs-shrink-host
+          ./f2fs-shrink-host self-test
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror \
+            UniXNU/scripts/dual_sys/f2fs-shrink.c -o f2fs-shrink
+          file f2fs-shrink
+          file f2fs-shrink | grep -q 'ARM aarch64'
+          file f2fs-shrink | grep -q 'statically linked'
+          readelf -h f2fs-shrink | grep -q 'AArch64'
+          sha256sum f2fs-shrink | tee f2fs-shrink.sha256
+
+      - name: Build Sheng-XNU-DualBooter selector.bin
+        run: |
+          make -C Sheng-XNU-DualBooter/firmware/selector test all
+          cp Sheng-XNU-DualBooter/firmware/selector/build/selector.bin ./selector.bin
+          ls -la selector.bin
+          sha256sum selector.bin | tee selector.bin.sha256
+
+      - name: Upload f2fs-shrink-aarch64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: f2fs-shrink-aarch64
+          path: |
+            f2fs-shrink
+            f2fs-shrink.sha256
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload dualboot-selector artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dualboot-selector
+          path: |
+            selector.bin
+            selector.bin.sha256
+          retention-days: 7
+          if-no-files-found: error
