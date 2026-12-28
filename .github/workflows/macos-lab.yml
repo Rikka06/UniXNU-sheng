@@ -49,6 +49,72 @@ jobs:
       cache_key: ${{ inputs.kernel_cache_key }}
       config_dir: ${{ inputs.page_size == '4k' && 'sheng_macos_4k' || 'sheng_macos' }}
 
+  build-f2fs-shrink:
+    if: ${{ !inputs.export_build_inputs }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out device repository (pins only)
+        uses: actions/checkout@v4
+        with:
+          path: device
+          submodules: false
+
+      - name: Resolve UniXNU commit pin
+        id: pin
+        env:
+          INPUT_CORE_REF: ${{ inputs.core_ref }}
+        run: |
+          python3 - device/configs/companion-pins.toml <<'PY'
+          import os, re, tomllib
+          from pathlib import Path
+
+          override = os.environ.get('INPUT_CORE_REF', '').strip()
+          if override:
+              ref = override
+          else:
+              data = tomllib.loads(Path('device/configs/companion-pins.toml').read_text(encoding='utf-8'))
+              ref = data['companion']['unixnu']['commit']
+              if not re.fullmatch(r'[0-9a-f]{40}', ref):
+                  raise SystemExit(f'Invalid pinned UniXNU commit: {ref!r}')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as out:
+              out.write(f'unixnu_ref={ref}\n')
+          print(f'Resolved UniXNU ref for f2fs-shrink: {ref}')
+          PY
+
+      - name: Check out UniXNU dual_sys helper source
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ steps.pin.outputs.unixnu_ref }}
+          path: UniXNU
+          submodules: false
+          sparse-checkout: |
+            scripts/dual_sys
+
+      - name: Cross-compile static AArch64 f2fs-shrink helper
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu file binutils
+          gcc -O2 -Wall -Wextra -Werror UniXNU/scripts/dual_sys/f2fs-shrink.c -o f2fs-shrink-host
+          ./f2fs-shrink-host self-test
+          aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror \
+            UniXNU/scripts/dual_sys/f2fs-shrink.c -o f2fs-shrink
+          file f2fs-shrink
+          file f2fs-shrink | grep -q 'ARM aarch64'
+          file f2fs-shrink | grep -q 'statically linked'
+          readelf -h f2fs-shrink | grep -q 'AArch64'
+          sha256sum f2fs-shrink | tee f2fs-shrink.sha256
+
+      - name: Upload f2fs-shrink-aarch64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: f2fs-shrink-aarch64
+          path: |
+            f2fs-shrink
+            f2fs-shrink.sha256
+          retention-days: 7
+
   images:
     if: ${{ !inputs.export_build_inputs }}
     runs-on: macos-26
@@ -65,6 +131,28 @@ jobs:
         with:
           path: device
           submodules: recursive
+
+      - name: Patch ShengUfs RootLayout.h strictly to unixnu partition
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path('device/drivers/ShengUfs/RootLayout.h')
+          raw = path.read_bytes()
+          text = raw.decode('utf-8')
+          old = '  static const char wanted[] = "userdata";'
+          new = '  static const char wanted[] = "unixnu";'
+          if text.count(old) != 1:
+              raise SystemExit(f'Expected exactly 1 occurrence of {old!r} in {path}, found {text.count(old)}')
+          if new in text:
+              raise SystemExit(f'Unexpected existing occurrence of {new!r} in {path}')
+          patched = text.replace(old, new, 1)
+          if patched.count(new) != 1 or old in patched:
+              raise SystemExit(f'Post-patch verification failed for {path}')
+          path.write_bytes(patched.encode('utf-8'))
+          print(f'PASS: strictly patched {path} ("userdata" -> "unixnu")')
+          PY
+          git -C device/drivers/ShengUfs diff -- RootLayout.h
 
       - name: Resolve refs and build target
         id: refs
@@ -266,6 +354,10 @@ jobs:
           DEFCONFIG: ${{ steps.refs.outputs.defconfig }}
           UNIXNU_ROOT: ${{ github.workspace }}/UniXNU
         run: |
+          if [ -z "${UNIXNU_LAB_PASSWORD:-}" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+            echo "::warning::UNIXNU_LAB_PASSWORD is not set; using public default password 'password' for user 'unixnu'. Change it after first login!"
+          fi
           ./unixnu defconfig "$DEFCONFIG" -D ../device --os macos-27
           ./unixnu fetch --os macos-27
           if [ '${{ inputs.root_storage }}' = true ]; then
@@ -278,6 +370,10 @@ jobs:
         id: build-images
         working-directory: device
         run: |
+          if [ -z "${UNIXNU_LAB_PASSWORD:-}" ]; then
+            export UNIXNU_LAB_PASSWORD="password"
+            echo "::warning::UNIXNU_LAB_PASSWORD is not set; using public default password 'password' for user 'unixnu'. Change it after first login!"
+          fi
           scripts/package.sh \
             --os macos-27 \
             --page-size "${{ inputs.page_size }}" \
@@ -308,20 +404,121 @@ jobs:
           BUILD_ROOT_STORAGE: ${{ inputs.root_storage }}
           WORK_DIR: ${{ steps.refs.outputs.work_dir }}
         run: |
-          mkdir -p artifacts
-          cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts/
-          [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts/
+          mkdir -p artifacts-boot artifacts-root
+          cp "$WORK_DIR"/boot/boot*.img "$WORK_DIR/payload/payload.img" "$WORK_DIR/kernel/kernel.macho" "$WORK_DIR/package.manifest.json" artifacts-boot/
+          [ -f "$WORK_DIR/runtime/data.dbr" ] && cp "$WORK_DIR/runtime/data.dbr" artifacts-boot/
+          [ -f "$WORK_DIR/runtime/inputs.json" ] && cp "$WORK_DIR/runtime/inputs.json" artifacts-boot/
           if [ "$BUILD_ROOT_STORAGE" = true ] && [ -f "$WORK_DIR/userdata/userdata-root.img" ]; then
-            cp "$WORK_DIR/userdata/userdata-root.json" artifacts/
-            zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts/userdata-root.img.zst
+            cp "$WORK_DIR/userdata/userdata-root.json" artifacts-boot/
+            zstd -T0 -3 --sparse "$WORK_DIR/userdata/userdata-root.img" -o artifacts-root/userdata-root.img.zst
+            rm -f "$WORK_DIR/userdata/userdata-root.img"
+            python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          src = Path('artifacts-root/userdata-root.img.zst')
+          out_dir = Path('artifacts-root')
+          sha_out = Path('artifacts-boot/userdata-root.img.zst.sha256')
+          chunk_limit = 4000 * 1024 * 1024  # 4000 MiB (< 4.2 GB, safely below GitHub 10 GB per-artifact cap)
+          buf_size = 8 * 1024 * 1024
+          max_parts = 5  # covers up to 20,000 MiB compressed (> 16.4 GiB raw image)
+
+          full_hash = hashlib.sha256()
+          lines = []
+          part_idx = 0
+          total_bytes = 0
+          with src.open('rb') as inp:
+              while True:
+                  part_name = f'userdata-root.img.zst.part{part_idx:02d}'
+                  part_path = out_dir / part_name
+                  part_hash = hashlib.sha256()
+                  written = 0
+                  with part_path.open('wb') as out:
+                      while written < chunk_limit:
+                          data = inp.read(min(buf_size, chunk_limit - written))
+                          if not data:
+                              break
+                          out.write(data)
+                          full_hash.update(data)
+                          part_hash.update(data)
+                          written += len(data)
+                  if written == 0:
+                      part_path.unlink(missing_ok=True)
+                      break
+                  total_bytes += written
+                  lines.append(f'{part_hash.hexdigest()}  {part_name}')
+                  print(f'{part_name}: {written} bytes sha256={part_hash.hexdigest()}')
+                  part_idx += 1
+                  if part_idx > max_parts:
+                      raise SystemExit(f'Compressed root image exceeded {max_parts} x 4000 MiB parts')
+
+          if part_idx == 0:
+              raise SystemExit('userdata-root.img.zst is empty')
+          lines.insert(0, f'{full_hash.hexdigest()}  userdata-root.img.zst')
+          sha_out.write_text('\n'.join(lines) + '\n', encoding='utf-8')
+          print(f'userdata-root.img.zst: {total_bytes} bytes in {part_idx} part(s) sha256={full_hash.hexdigest()}')
+          src.unlink()
+          PY
           fi
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload boot and seed artifacts
+        uses: actions/upload-artifact@v4
         with:
-          name: sheng-macos-27-${{ inputs.page_size }}
-          path: artifacts/
+          name: sheng-macos-27-${{ inputs.page_size }}-boot
+          path: artifacts-boot/
           compression-level: 0
-          retention-days: 1
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload root storage part 00
+        if: inputs.root_storage
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos-27-${{ inputs.page_size }}-root-part-00
+          path: artifacts-root/userdata-root.img.zst.part00
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload root storage part 01
+        if: inputs.root_storage
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos-27-${{ inputs.page_size }}-root-part-01
+          path: artifacts-root/userdata-root.img.zst.part01
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload root storage part 02
+        if: inputs.root_storage
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos-27-${{ inputs.page_size }}-root-part-02
+          path: artifacts-root/userdata-root.img.zst.part02
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload root storage part 03
+        if: inputs.root_storage
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos-27-${{ inputs.page_size }}-root-part-03
+          path: artifacts-root/userdata-root.img.zst.part03
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Upload root storage part 04
+        if: inputs.root_storage
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos-27-${{ inputs.page_size }}-root-part-04
+          path: artifacts-root/userdata-root.img.zst.part04
+          compression-level: 0
+          retention-days: 7
+          if-no-files-found: ignore
 
       - uses: actions/upload-artifact@v4
         if: failure()
